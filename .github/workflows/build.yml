@@ -1,0 +1,459 @@
+name: Build Daily Doze APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+
+      - name: Find web app (folder or zip)
+        run: |
+          mkdir -p "$RUNNER_TEMP/web"
+          if [ -f index.html ] && [ -d mp ]; then
+            cp -r index.html mp "$RUNNER_TEMP/web/"
+          else
+            ZIP=$(find . -maxdepth 1 -iname '*.zip' | head -n 1)
+            if [ -z "$ZIP" ]; then
+              echo "::error::Repo me Daily_Doze.zip (ya index.html aur mp folder) upload karein"
+              exit 1
+            fi
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/unz"
+            SRC=$(dirname "$(find "$RUNNER_TEMP/unz" -name index.html | head -n 1)")
+            cp -r "$SRC/index.html" "$SRC/mp" "$RUNNER_TEMP/web/"
+          fi
+
+      - name: Create Android project
+        run: |
+          mkdir -p android/app/src/main/java/com/mudassar/dailydoze
+          mkdir -p android/app/src/main/res/values android/app/src/main/res/drawable
+          mkdir -p android/app/src/main/assets
+          cp -r "$RUNNER_TEMP/web/." android/app/src/main/assets/
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DailyDoze"
+          include ":app"
+          EOF
+
+          cat > android/build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.5.2" apply false }
+          EOF
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id "com.android.application" }
+          android {
+              namespace "com.mudassar.dailydoze"
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.mudassar.dailydoze"
+                  minSdk 29
+                  targetSdk 34
+                  versionCode((System.getenv("GITHUB_RUN_NUMBER") ?: "1") as Integer)
+                  versionName "1.0." + (System.getenv("GITHUB_RUN_NUMBER") ?: "1")
+              }
+              signingConfigs {
+                  fixed {
+                      storeFile rootProject.file("doze.p12")
+                      storeType "pkcs12"
+                      storePassword "dailydoze"
+                      keyAlias "doze"
+                      keyPassword "dailydoze"
+                  }
+              }
+              buildTypes { debug { signingConfig signingConfigs.fixed } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              androidResources { noCompress "wasm", "bin", "data" }
+          }
+          EOF
+
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+              <application
+                  android:label="Daily Doze"
+                  android:icon="@drawable/ic_launcher"
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > android/app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:statusBarColor">#0B0B0D</item>
+                  <item name="android:navigationBarColor">#0B0B0D</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > android/app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0B0B0D" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#22D3EE" android:pathData="M54,16a38,38 0 1,0 0.1,0zM54,24a30,30 0 1,1 -0.1,0z" />
+              <path android:fillColor="#FF3B5C" android:pathData="M54,34a20,20 0 1,0 0.1,0z" />
+          </vector>
+          EOF
+
+      - name: Add Android code
+        run: |
+          cat > android/app/src/main/java/com/mudassar/dailydoze/MainActivity.java <<'EOF'
+          package com.mudassar.dailydoze;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.view.WindowManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.io.ByteArrayInputStream;
+          import java.io.IOException;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+              private static final String HOST = "appassets.androidplatform.net";
+              private static final int REQ_PERM = 1, REQ_FILE = 2;
+              private WebView web;
+              private PermissionRequest pending;
+              private ValueCallback<Uri[]> fileCallback;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  web = new WebView(this);
+                  web.setBackgroundColor(0xFF0B0B0D);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setAllowFileAccess(false);
+
+                  web.addJavascriptInterface(new Saver(), "AndroidSaver");
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!HOST.equals(u.getHost())) return null;
+                          String path = u.getPath() == null || u.getPath().equals("/") ? "index.html" : u.getPath().substring(1);
+                          try {
+                              String mime = mimeOf(path);
+                              return new WebResourceResponse(mime, mime.startsWith("text/") ? "UTF-8" : null, getAssets().open(path));
+                          } catch (IOException e) {
+                              return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null,
+                                      new ByteArrayInputStream(new byte[0]));
+                          }
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          return !HOST.equals(r.getUrl().getHost());
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest request) {
+                          runOnUiThread(() -> {
+                              if (!HOST.equals(request.getOrigin().getHost())) {
+                                  request.deny();
+                                  return;
+                              }
+                              List<String> need = new ArrayList<>();
+                              for (String res : request.getResources()) {
+                                  String p = androidPermission(res);
+                                  if (p != null && checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
+                              }
+                              if (need.isEmpty()) {
+                                  request.grant(request.getResources());
+                              } else {
+                                  pending = request;
+                                  requestPermissions(need.toArray(new String[0]), REQ_PERM);
+                              }
+                          });
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                          if (fileCallback != null) fileCallback.onReceiveValue(null);
+                          fileCallback = callback;
+                          List<String> types = new ArrayList<>();
+                          for (String t : params.getAcceptTypes())
+                              for (String part : t.split(","))
+                                  if (part.contains("/")) types.add(part.trim());
+                          Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                          i.addCategory(Intent.CATEGORY_OPENABLE);
+                          i.setType(types.size() == 1 ? types.get(0) : "*/*");
+                          if (types.size() > 1) i.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                          if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE)
+                              i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                          try {
+                              startActivityForResult(i, REQ_FILE);
+                          } catch (Exception e) {
+                              fileCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  web.loadUrl("https://" + HOST + "/index.html");
+              }
+
+              private static String mimeOf(String path) {
+                  if (path.endsWith(".html")) return "text/html";
+                  if (path.endsWith(".js")) return "text/javascript";
+                  if (path.endsWith(".wasm")) return "application/wasm";
+                  return "application/octet-stream";
+              }
+
+              private static String androidPermission(String resource) {
+                  if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) return Manifest.permission.CAMERA;
+                  if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) return Manifest.permission.RECORD_AUDIO;
+                  return null;
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  if (code != REQ_PERM || pending == null) return;
+                  boolean ok = results.length > 0;
+                  for (int r : results) ok &= r == PackageManager.PERMISSION_GRANTED;
+                  if (ok) pending.grant(pending.getResources());
+                  else pending.deny();
+                  pending = null;
+              }
+
+              @Override
+              protected void onActivityResult(int code, int result, Intent data) {
+                  if (code != REQ_FILE || fileCallback == null) return;
+                  Uri[] uris = null;
+                  if (result == RESULT_OK && data != null) {
+                      if (data.getClipData() != null) {
+                          uris = new Uri[data.getClipData().getItemCount()];
+                          for (int i = 0; i < uris.length; i++) uris[i] = data.getClipData().getItemAt(i).getUri();
+                      } else if (data.getData() != null) {
+                          uris = new Uri[]{data.getData()};
+                      }
+                  }
+                  fileCallback.onReceiveValue(uris);
+                  fileCallback = null;
+              }
+
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript(
+                          "(function(){var e=document.getElementById('editor'),b=document.getElementById('edBack');"
+                                  + "var m=document.querySelector('.modal button');"
+                                  + "if(m){m.click();return true}if(e&&!e.hidden&&b){b.click();return true}return false})()",
+                          handled -> {
+                              if (!"true".equals(handled)) moveTaskToBack(true);
+                          });
+              }
+
+              /** Saves exported videos to Movies/DailyDoze so they show in the gallery. */
+              private class Saver {
+                  private Uri uri;
+                  private OutputStream out;
+
+                  @JavascriptInterface
+                  public synchronized boolean begin(String name, String mime) {
+                      try {
+                          abort();
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+                          v.put(MediaStore.Video.Media.MIME_TYPE, mime);
+                          v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/DailyDoze");
+                          v.put(MediaStore.Video.Media.IS_PENDING, 1);
+                          uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+                          out = getContentResolver().openOutputStream(uri);
+                          return out != null;
+                      } catch (Exception e) {
+                          abort();
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public synchronized boolean write(String base64) {
+                      try {
+                          out.write(Base64.decode(base64, Base64.DEFAULT));
+                          return true;
+                      } catch (Exception e) {
+                          abort();
+                          return false;
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public synchronized boolean finish() {
+                      try {
+                          out.close();
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.Video.Media.IS_PENDING, 0);
+                          getContentResolver().update(uri, v, null, null);
+                          uri = null;
+                          out = null;
+                          return true;
+                      } catch (Exception e) {
+                          abort();
+                          return false;
+                      }
+                  }
+
+                  private void abort() {
+                      try {
+                          if (out != null) out.close();
+                      } catch (IOException ignored) {
+                      }
+                      if (uri != null) getContentResolver().delete(uri, null, null);
+                      out = null;
+                      uri = null;
+                  }
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/assets/bridge.js <<'EOF'
+          (function(){
+            if(!window.AndroidSaver) return;
+            const b64=blob=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.slice(r.result.indexOf(',')+1));r.onerror=no;r.readAsDataURL(blob)});
+            const downloads={async save({filename,data}){
+              const mime=(data.type||'video/mp4').split(';')[0];
+              if(!AndroidSaver.begin(filename,mime)) throw {code:'storage'};
+              for(let i=0;i<data.size;i+=524288){
+                if(!AndroidSaver.write(await b64(data.slice(i,i+524288)))) throw {code:'write'};
+              }
+              if(!AndroidSaver.finish()) throw {code:'finish'};
+            }};
+            window.claude={use:async name=>name==='downloads'?downloads:null};
+          })();
+          EOF
+
+          # load the save-to-gallery bridge before the app's own script
+          sed -i '0,/<body>/s//<body><script src="bridge.js"><\/script>/' android/app/src/main/assets/index.html
+          grep -q 'bridge.js' android/app/src/main/assets/index.html
+
+      - name: Restore signing key
+        run: |
+          base64 -d > android/doze.p12 <<'EOF'
+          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
+          EOF
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk DailyDoze.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: DailyDoze-apk
+          path: DailyDoze.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${GITHUB_RUN_NUMBER}" DailyDoze.apk --title "Daily Doze v${GITHUB_RUN_NUMBER}" --notes "Android APK" --target "${GITHUB_SHA}"
